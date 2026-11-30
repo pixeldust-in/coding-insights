@@ -19,11 +19,9 @@ export interface TranscriptSummary {
 	userCount: number;
 	/** Assistant turns, deduplicated by message.id (streamed chunks share one id). */
 	assistantMessages: number;
-	/** Raw assistant lines, not deduplicated — what the session listing has always shown. */
-	assistantLines: number;
-	/** Listing token totals: summed per assistant line, input includes cache tokens. */
-	listingInputTokens: number;
-	listingOutputTokens: number;
+	/** Token totals per deduplicated assistant turn; input includes cache read/creation. */
+	inputTokens: number;
+	outputTokens: number;
 	toolCallCount: number;
 	modelUsage: Record<string, ModelTokenTotals>;
 	toolCounts: Record<string, number>;
@@ -60,7 +58,7 @@ const YIELD_EVERY_LINES = 2000;
 // Bump version whenever TranscriptSummary or the scan logic changes.
 const summaryCache = createPersistentFileCache<TranscriptSummary>({
 	name: 'claude-transcripts',
-	version: 1,
+	version: 2,
 	scan: scanTranscript
 });
 
@@ -146,9 +144,8 @@ async function scanTranscript(filePath: string): Promise<TranscriptSummary> {
 		durationMinutes: 0,
 		userCount: 0,
 		assistantMessages: 0,
-		assistantLines: 0,
-		listingInputTokens: 0,
-		listingOutputTokens: 0,
+		inputTokens: 0,
+		outputTokens: 0,
 		toolCallCount: 0,
 		modelUsage: {},
 		toolCounts: {},
@@ -199,25 +196,25 @@ async function scanTranscript(filePath: string): Promise<TranscriptSummary> {
 				if (!s.firstPrompt) s.firstPrompt = cleanPromptPreview(text).slice(0, 200);
 			}
 		} else if (parsed.type === 'assistant') {
-			s.assistantLines++;
 			if (!msg) continue;
 
-			const usage = msg.usage;
-			if (usage) {
-				s.listingInputTokens +=
-					(usage.input_tokens ?? 0) +
-					(usage.cache_read_input_tokens ?? 0) +
-					(usage.cache_creation_input_tokens ?? 0);
-				s.listingOutputTokens += usage.output_tokens ?? 0;
-			}
-
-			// Streamed chunks share one message.id — count and bill each id once.
+			// Streamed chunks share one message.id and each repeats the turn's full
+			// usage — count and bill each id once.
 			const id = msg.id;
 			if (id) {
 				if (seenAssistantIds.has(id)) continue;
 				seenAssistantIds.add(id);
 			}
 			s.assistantMessages++;
+
+			const usage = msg.usage;
+			if (usage) {
+				s.inputTokens +=
+					(usage.input_tokens ?? 0) +
+					(usage.cache_read_input_tokens ?? 0) +
+					(usage.cache_creation_input_tokens ?? 0);
+				s.outputTokens += usage.output_tokens ?? 0;
+			}
 
 			// Skip synthetic/placeholder "models" like "<synthetic>" — locally-generated
 			// error/system turns with zero usage. Real model ids never start with "<".

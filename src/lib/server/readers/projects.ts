@@ -203,9 +203,9 @@ async function parseJsonlInfo(filePath: string): Promise<ParsedJsonlInfo> {
 			firstPrompt: t.firstPrompt,
 			sessionName: t.sessionName,
 			userCount: t.userCount,
-			assistantCount: t.assistantLines,
-			inputTokens: t.listingInputTokens,
-			outputTokens: t.listingOutputTokens,
+			assistantCount: t.assistantMessages,
+			inputTokens: t.inputTokens,
+			outputTokens: t.outputTokens,
 			durationMinutes: t.durationMinutes
 		};
 	} catch {
