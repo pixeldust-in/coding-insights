@@ -58,7 +58,7 @@ const YIELD_EVERY_LINES = 2000;
 // Bump version whenever TranscriptSummary or the scan logic changes.
 const summaryCache = createPersistentFileCache<TranscriptSummary>({
 	name: 'claude-transcripts',
-	version: 2,
+	version: 3,
 	scan: scanTranscript
 });
 
@@ -198,34 +198,38 @@ async function scanTranscript(filePath: string): Promise<TranscriptSummary> {
 		} else if (parsed.type === 'assistant') {
 			if (!msg) continue;
 
-			// Streamed chunks share one message.id and each repeats the turn's full
-			// usage — count and bill each id once.
+			// Claude Code writes one line per content block of a reply (thinking, text,
+			// tool_use, …), all sharing message.id, and every line repeats the reply's
+			// full usage. Count the reply and bill its tokens once, on its first line —
+			// but read the content blocks of every line, or tool calls (usually on a
+			// later line) are missed.
 			const id = msg.id;
-			if (id) {
-				if (seenAssistantIds.has(id)) continue;
-				seenAssistantIds.add(id);
-			}
-			s.assistantMessages++;
+			const firstLineOfReply = !id || !seenAssistantIds.has(id);
+			if (id) seenAssistantIds.add(id);
 
 			const usage = msg.usage;
-			if (usage) {
-				s.inputTokens +=
-					(usage.input_tokens ?? 0) +
-					(usage.cache_read_input_tokens ?? 0) +
-					(usage.cache_creation_input_tokens ?? 0);
-				s.outputTokens += usage.output_tokens ?? 0;
-			}
+			if (firstLineOfReply) {
+				s.assistantMessages++;
 
-			// Skip synthetic/placeholder "models" like "<synthetic>" — locally-generated
-			// error/system turns with zero usage. Real model ids never start with "<".
-			const model = msg.model;
-			if (model && !model.startsWith('<')) {
-				const totals = (s.modelUsage[model] ??= { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 });
 				if (usage) {
-					totals.input += usage.input_tokens ?? 0;
-					totals.output += usage.output_tokens ?? 0;
-					totals.cacheRead += usage.cache_read_input_tokens ?? 0;
-					totals.cacheCreation += usage.cache_creation_input_tokens ?? 0;
+					s.inputTokens +=
+						(usage.input_tokens ?? 0) +
+						(usage.cache_read_input_tokens ?? 0) +
+						(usage.cache_creation_input_tokens ?? 0);
+					s.outputTokens += usage.output_tokens ?? 0;
+				}
+
+				// Skip synthetic/placeholder "models" like "<synthetic>" — locally-generated
+				// error/system turns with zero usage. Real model ids never start with "<".
+				const model = msg.model;
+				if (model && !model.startsWith('<')) {
+					const totals = (s.modelUsage[model] ??= { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 });
+					if (usage) {
+						totals.input += usage.input_tokens ?? 0;
+						totals.output += usage.output_tokens ?? 0;
+						totals.cacheRead += usage.cache_read_input_tokens ?? 0;
+						totals.cacheCreation += usage.cache_creation_input_tokens ?? 0;
+					}
 				}
 			}
 
