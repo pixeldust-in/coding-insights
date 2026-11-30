@@ -11,6 +11,7 @@ import type { CodexSessionListItem } from '../types.js';
 import type { ConversationMessage } from '../../types.js';
 import { renderMessagesMarkdown } from '../../readers/sessions.js';
 import { createPersistentFileCache, createRecentFileCache } from '../../file-cache.js';
+import { searchConversation, type ConversationSearchResult } from '../../conversation-search.js';
 
 // Codex rollouts are large (GBs in total, single files of 300MB+). Per-file
 // results are cached by path+mtime+size and persisted, so only rollouts that
@@ -117,4 +118,14 @@ export async function loadCodexSessionMessages(
 	const filePath = findSessionFile(sessionId);
 	if (!filePath) return { messages: [], totalCount: 0 };
 	return loadMessagePage(filePath, offset, limit);
+}
+
+/** Find the messages of a Codex session that contain `query`; null when the session is unknown. */
+export async function searchCodexSession(
+	sessionId: string,
+	query: string
+): Promise<ConversationSearchResult | null> {
+	const filePath = findSessionFile(sessionId);
+	if (!filePath) return null;
+	return searchConversation(await conversationCache.get(filePath), query);
 }

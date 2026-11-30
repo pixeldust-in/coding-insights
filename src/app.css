@@ -492,3 +492,13 @@ html.light .shiki span {
 	max-width: 100%;
 	border-radius: 8px;
 }
+
+/* In-conversation search highlights (CSS Custom Highlight API) */
+::highlight(conv-search) {
+	background-color: color-mix(in srgb, var(--color-warning) 35%, transparent);
+	color: inherit;
+}
+::highlight(conv-search-current) {
+	background-color: var(--color-accent);
+	color: var(--color-bg);
+}

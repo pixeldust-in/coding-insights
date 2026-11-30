@@ -150,5 +150,5 @@
 	{/if}
 
 	<!-- Messages -->
-	<MessageThread messages={allMessages} {totalCount} onLoadMore={loadMore} bind:hideTools />
+	<MessageThread messages={allMessages} {totalCount} onLoadMore={loadMore} bind:hideTools searchUrl={`/api/claude/sessions/${data.sessionId}/search`} />
 </div>

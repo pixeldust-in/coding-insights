@@ -248,3 +248,11 @@ function mergeSessionData(
 		linesRemoved: meta?.lines_removed
 	};
 }
+
+/** The project directory holding a session's transcript, or null if none does. */
+export function findProjectDirForSession(sessionId: string): string | null {
+	for (const p of listProjects()) {
+		if (existsSync(join(PROJECTS_DIR, p.dirName, `${sessionId}.jsonl`))) return p.dirName;
+	}
+	return null;
+}

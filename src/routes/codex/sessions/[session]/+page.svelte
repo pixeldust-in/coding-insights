@@ -45,5 +45,5 @@
 	</div>
 
 	<!-- Messages -->
-	<MessageThread messages={allMessages} {totalCount} onLoadMore={loadMore} />
+	<MessageThread messages={allMessages} {totalCount} onLoadMore={loadMore} searchUrl={`/api/codex/sessions/${data.sessionId}/search`} />
 </div>
