@@ -1,10 +1,8 @@
-import { createReadStream, readdirSync } from 'fs';
+import { readdirSync } from 'fs';
 import { join } from 'path';
-import { createInterface } from 'readline';
 import { PROJECTS_DIR } from '../config.js';
-import { getCachedAsync } from '../cache.js';
 import { decodeDirName, shortName } from '../parsers/path-codec.js';
-import { computeActiveDuration } from './projects.js';
+import { getTranscriptSummary, type ModelTokenTotals, type TranscriptSummary } from '../transcript-index.js';
 import type {
 	StatsCache,
 	ModelUsage,
@@ -47,182 +45,20 @@ interface SessionScan {
 	languages: Record<string, number>;
 }
 
-interface ModelTokenTotals {
-	input: number;
-	output: number;
-	cacheRead: number;
-	cacheCreation: number;
-}
-
-interface RawLine {
-	type?: string;
-	timestamp?: string;
-	message?: {
-		id?: string;
-		model?: string;
-		content?: unknown;
-		usage?: {
-			input_tokens?: number;
-			output_tokens?: number;
-			cache_read_input_tokens?: number;
-			cache_creation_input_tokens?: number;
-		};
-	};
-}
-
-const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'Update']);
-
-const EXT_TO_LANGUAGE: Record<string, string> = {
-	ts: 'TypeScript', tsx: 'TypeScript', mts: 'TypeScript', cts: 'TypeScript',
-	js: 'JavaScript', jsx: 'JavaScript', mjs: 'JavaScript', cjs: 'JavaScript',
-	py: 'Python', rb: 'Ruby', go: 'Go', rs: 'Rust', java: 'Java', kt: 'Kotlin',
-	swift: 'Swift', c: 'C', h: 'C', cpp: 'C++', cc: 'C++', cxx: 'C++', hpp: 'C++',
-	cs: 'C#', php: 'PHP', svelte: 'Svelte', vue: 'Vue', html: 'HTML', css: 'CSS',
-	scss: 'SCSS', sass: 'SCSS', less: 'Less', json: 'JSON', jsonc: 'JSON',
-	yaml: 'YAML', yml: 'YAML', toml: 'TOML', xml: 'XML', sql: 'SQL',
-	md: 'Markdown', markdown: 'Markdown', mdx: 'Markdown',
-	sh: 'Shell', bash: 'Shell', zsh: 'Shell', fish: 'Shell',
-	dart: 'Dart', scala: 'Scala', clj: 'Clojure', ex: 'Elixir', exs: 'Elixir',
-	lua: 'Lua', r: 'R', pl: 'Perl', proto: 'Protobuf', graphql: 'GraphQL',
-	gql: 'GraphQL', tf: 'Terraform', dockerfile: 'Dockerfile'
-};
-
-function languageForPath(filePath: string): string | null {
-	const base = filePath.split('/').pop() ?? filePath;
-	if (base.toLowerCase() === 'dockerfile') return 'Dockerfile';
-	const dot = base.lastIndexOf('.');
-	if (dot <= 0) return null;
-	const ext = base.slice(dot + 1).toLowerCase();
-	return EXT_TO_LANGUAGE[ext] ?? ext;
-}
-
-function isCommandText(text: string): boolean {
-	const t = text.trim();
-	return t.startsWith('<command-name>') || t.startsWith('<local-command');
-}
-
-/** True when a user line carries a real prompt (not a tool result or slash-command echo). */
-function userLineHasPrompt(content: unknown): boolean {
-	if (typeof content === 'string') {
-		return content.trim() !== '' && !isCommandText(content);
-	}
-	if (Array.isArray(content)) {
-		const text = content
-			.filter((b): b is { type: string; text?: string } => !!b && typeof b === 'object')
-			.filter((b) => b.type === 'text' && typeof b.text === 'string')
-			.map((b) => b.text as string)
-			.join(' ');
-		return text.trim() !== '' && !isCommandText(text);
-	}
-	return false;
-}
-
-async function scanSessionFile(filePath: string, sessionId: string): Promise<SessionScan> {
-	const scan: SessionScan = {
+/** Per-session view of a cached transcript summary, as the aggregation below uses it. */
+function toSessionScan(sessionId: string, t: TranscriptSummary): SessionScan {
+	return {
 		sessionId,
-		date: '',
-		hour: null,
-		messageCount: 0,
-		toolCallCount: 0,
-		durationMinutes: 0,
-		startTimestamp: '',
-		modelUsage: {},
-		toolCounts: {},
-		languages: {}
+		date: t.startTimestamp ? t.startTimestamp.split('T')[0] : '',
+		hour: t.startTimestamp ? new Date(t.startTimestamp).getHours() : null,
+		messageCount: t.userCount + t.assistantMessages,
+		toolCallCount: t.toolCallCount,
+		durationMinutes: t.durationMinutes,
+		startTimestamp: t.startTimestamp,
+		modelUsage: t.modelUsage,
+		toolCounts: t.toolCounts,
+		languages: t.languages
 	};
-
-	const seenAssistantIds = new Set<string>();
-	const timestamps: number[] = [];
-	let userCount = 0;
-	let assistantCount = 0;
-	let earliestMs = Infinity;
-
-	const rl = createInterface({
-		input: createReadStream(filePath, { encoding: 'utf-8' }),
-		crlfDelay: Infinity
-	});
-
-	for await (const line of rl) {
-		if (!line.trim()) continue;
-
-		let parsed: RawLine;
-		try {
-			parsed = JSON.parse(line);
-		} catch {
-			continue;
-		}
-
-		if (parsed.timestamp) {
-			const ms = new Date(parsed.timestamp).getTime();
-			if (!isNaN(ms)) {
-				timestamps.push(ms);
-				if (ms < earliestMs) {
-					earliestMs = ms;
-					scan.startTimestamp = parsed.timestamp;
-				}
-			}
-		}
-
-		const msg = parsed.message;
-
-		if (parsed.type === 'assistant') {
-			if (!msg) continue;
-			// Streamed chunks share one message.id — count and bill each id once.
-			const id = msg.id;
-			if (id) {
-				if (seenAssistantIds.has(id)) continue;
-				seenAssistantIds.add(id);
-			}
-			assistantCount++;
-
-			// Skip synthetic/placeholder "models" like "<synthetic>" — these are
-			// locally-generated error/system turns (API errors, interruptions) with
-			// zero token usage, not real model inferences. Real model ids never start with "<".
-			const model = msg.model;
-			if (model && !model.startsWith('<')) {
-				const totals = (scan.modelUsage[model] ??= {
-					input: 0,
-					output: 0,
-					cacheRead: 0,
-					cacheCreation: 0
-				});
-				const usage = msg.usage;
-				if (usage) {
-					totals.input += usage.input_tokens ?? 0;
-					totals.output += usage.output_tokens ?? 0;
-					totals.cacheRead += usage.cache_read_input_tokens ?? 0;
-					totals.cacheCreation += usage.cache_creation_input_tokens ?? 0;
-				}
-			}
-
-			if (Array.isArray(msg.content)) {
-				for (const block of msg.content) {
-					if (!block || typeof block !== 'object') continue;
-					const b = block as { type?: string; name?: string; input?: Record<string, unknown> };
-					if (b.type !== 'tool_use' || !b.name) continue;
-					scan.toolCallCount++;
-					scan.toolCounts[b.name] = (scan.toolCounts[b.name] || 0) + 1;
-					if (EDIT_TOOLS.has(b.name)) {
-						const p = b.input?.file_path ?? b.input?.notebook_path ?? b.input?.path;
-						if (typeof p === 'string') {
-							const lang = languageForPath(p);
-							if (lang) scan.languages[lang] = (scan.languages[lang] || 0) + 1;
-						}
-					}
-				}
-			}
-		} else if (parsed.type === 'user') {
-			if (msg && userLineHasPrompt(msg.content)) userCount++;
-		}
-	}
-
-	scan.messageCount = userCount + assistantCount;
-	scan.durationMinutes = computeActiveDuration(timestamps);
-	if (scan.startTimestamp) {
-		scan.date = scan.startTimestamp.split('T')[0];
-		scan.hour = new Date(scan.startTimestamp).getHours();
-	}
-	return scan;
 }
 
 /** Enumerate every top-level `<sessionId>.jsonl` transcript across all project dirs. */
@@ -258,9 +94,9 @@ function listSessionFiles(): { filePath: string; sessionId: string; project: str
 }
 
 /**
- * Compute the full dashboard payload live from session transcripts. Each transcript
- * scan is memoised by path+mtime, so the first call reads every session and later
- * calls only re-scan files that changed.
+ * Compute the full dashboard payload live from session transcripts. Transcript
+ * summaries come from the shared transcript index (memory + disk cache keyed by
+ * path+mtime+size), so only files that changed since the last run are re-read.
  */
 export async function computeClaudeStats(): Promise<ComputedDashboardData> {
 	const sessionFiles = listSessionFiles();
@@ -286,7 +122,7 @@ export async function computeClaudeStats(): Promise<ComputedDashboardData> {
 	const scans = await Promise.all(
 		sessionFiles.map(async (sf) => {
 			try {
-				const scan = await getCachedAsync(sf.filePath, () => scanSessionFile(sf.filePath, sf.sessionId));
+				const scan = toSessionScan(sf.sessionId, await getTranscriptSummary(sf.filePath));
 				return { sf, scan };
 			} catch {
 				return null;

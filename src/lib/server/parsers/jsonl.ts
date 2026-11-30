@@ -22,26 +22,43 @@ interface RawJsonlLine {
 	[key: string]: unknown;
 }
 
+/** Compute active duration from timestamps: sum gaps ≤ 5 min, return minutes */
+export function computeActiveDuration(timestamps: number[]): number {
+	const MAX_GAP_MS = 5 * 60 * 1000;
+	let totalMs = 0;
+	for (let i = 1; i < timestamps.length; i++) {
+		const gap = timestamps[i] - timestamps[i - 1];
+		if (gap <= MAX_GAP_MS) {
+			totalMs += gap;
+		}
+	}
+	return totalMs / 60000;
+}
+
+export interface SessionTranscript {
+	/** Every conversation message, in order, deduplicated. */
+	messages: ConversationMessage[];
+	/** Active duration (minutes) computed from every timestamped line. */
+	activeDurationMinutes: number;
+}
+
 /**
- * Stream a JSONL session file and return deduplicated conversation messages.
+ * Stream a JSONL session file once and return all deduplicated conversation
+ * messages plus the session's active duration.
  * Assistant chunks with the same message.id are deduplicated — only the last one is kept.
  */
-export async function streamSessionMessages(
-	filePath: string,
-	options: { offset?: number; limit?: number } = {}
-): Promise<{ messages: ConversationMessage[]; totalCount: number }> {
-	const { offset = 0, limit = 50 } = options;
-
+export async function readSessionTranscript(filePath: string): Promise<SessionTranscript> {
 	// Claude Code archives old session transcripts: only a sessions-index.json
 	// entry remains, no .jsonl file on disk. Return empty so callers can still
 	// show the index-level metadata instead of 500-ing.
 	if (!existsSync(filePath)) {
-		return { messages: [], totalCount: 0 };
+		return { messages: [], activeDurationMinutes: 0 };
 	}
 
-	// Phase 1: Stream through the file, collecting messages and deduplicating
 	const messagesById = new Map<string, ConversationMessage>();
 	const orderedIds: string[] = [];
+	const timestamps: number[] = [];
+	let userSeq = 0;
 
 	const rl = createInterface({
 		input: createReadStream(filePath, { encoding: 'utf-8' }),
@@ -56,6 +73,11 @@ export async function streamSessionMessages(
 			parsed = JSON.parse(line);
 		} catch {
 			continue;
+		}
+
+		if (parsed.timestamp) {
+			const t = new Date(parsed.timestamp).getTime();
+			if (!isNaN(t)) timestamps.push(t);
 		}
 
 		if (parsed.type !== 'user' && parsed.type !== 'assistant') continue;
@@ -95,7 +117,9 @@ export async function streamSessionMessages(
 				continue;
 			}
 
-			const id = parsed.uuid ?? `user-${Date.now()}-${Math.random()}`;
+			// Deterministic fallback id, so ids stay stable across paginated requests.
+			const id = parsed.uuid ?? `user-${userSeq}`;
+			userSeq++;
 			const msg: ConversationMessage = {
 				id,
 				role: 'user',
@@ -109,11 +133,8 @@ export async function streamSessionMessages(
 		}
 	}
 
-	const totalCount = orderedIds.length;
-	const paginatedIds = orderedIds.slice(offset, offset + limit);
-	const messages = paginatedIds.map((id) => messagesById.get(id)!).filter(Boolean);
-
-	return { messages, totalCount };
+	const messages = orderedIds.map((id) => messagesById.get(id)!).filter(Boolean);
+	return { messages, activeDurationMinutes: computeActiveDuration(timestamps) };
 }
 
 /**

@@ -5,7 +5,7 @@ import { getSessionFacets } from '$lib/server/readers/session-facets.js';
 export const load: PageServerLoad = async ({ params }) => {
 	const projectDir = params.project;
 	const displayName = getProjectDisplayName(projectDir);
-	const sessions = listProjectSessions(projectDir);
+	const sessions = await listProjectSessions(projectDir);
 
 	// Enrich with facets data
 	const enriched = sessions.map((s) => {

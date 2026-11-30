@@ -1,9 +1,9 @@
+import { statSync } from 'fs';
 import { join } from 'path';
 import { PROJECTS_DIR } from '../config.js';
-import { streamSessionMessages } from '../parsers/jsonl.js';
+import { readSessionTranscript, type SessionTranscript } from '../parsers/jsonl.js';
 import { getSessionMeta } from './session-meta.js';
 import { getSessionFacets } from './session-facets.js';
-import { getActiveDurationFromJsonl } from './projects.js';
 import { renderMarkdown } from '../markdown.js';
 import type { ConversationMessage, SessionMeta, SessionFacets, TextBlock } from '../types.js';
 
@@ -18,6 +18,66 @@ export interface SessionDetail {
 	activeDurationMinutes: number;
 }
 
+// Parsed transcripts of recently opened sessions. Opening a conversation and
+// paging through it ("load more") reuse one parse instead of re-streaming the
+// whole file (some are 100MB+) on every request. Invalidated by mtime+size;
+// kept small since a single large transcript can hold a lot of message data.
+const MAX_CACHED_TRANSCRIPTS = 4;
+const transcriptCache = new Map<string, { mtimeMs: number; size: number; data: SessionTranscript }>();
+const transcriptInFlight = new Map<string, Promise<SessionTranscript>>();
+
+async function getSessionTranscript(filePath: string): Promise<SessionTranscript> {
+	let mtimeMs: number;
+	let size: number;
+	try {
+		({ mtimeMs, size } = statSync(filePath));
+	} catch {
+		return readSessionTranscript(filePath); // missing file → empty transcript
+	}
+
+	const cached = transcriptCache.get(filePath);
+	if (cached && cached.mtimeMs === mtimeMs && cached.size === size) {
+		// Refresh LRU position.
+		transcriptCache.delete(filePath);
+		transcriptCache.set(filePath, cached);
+		return cached.data;
+	}
+
+	const key = `${filePath}:${mtimeMs}:${size}`;
+	const pending = transcriptInFlight.get(key);
+	if (pending) return pending;
+
+	const promise = readSessionTranscript(filePath)
+		.then((data) => {
+			transcriptCache.delete(filePath);
+			transcriptCache.set(filePath, { mtimeMs, size, data });
+			while (transcriptCache.size > MAX_CACHED_TRANSCRIPTS) {
+				transcriptCache.delete(transcriptCache.keys().next().value!);
+			}
+			return data;
+		})
+		.finally(() => transcriptInFlight.delete(key));
+	transcriptInFlight.set(key, promise);
+	return promise;
+}
+
+/**
+ * A page of messages, deep-copied so markdown rendering (which mutates messages)
+ * never touches the cached raw transcript.
+ */
+async function getMessagePage(
+	filePath: string,
+	offset: number,
+	limit: number
+): Promise<{ messages: ConversationMessage[]; totalCount: number; activeDurationMinutes: number }> {
+	const t = await getSessionTranscript(filePath);
+	return {
+		messages: structuredClone(t.messages.slice(offset, offset + limit)),
+		totalCount: t.messages.length,
+		activeDurationMinutes: t.activeDurationMinutes
+	};
+}
+
 export async function loadSession(
 	projectDir: string,
 	sessionId: string,
@@ -25,10 +85,9 @@ export async function loadSession(
 	limit = 50
 ): Promise<SessionDetail> {
 	const filePath = join(PROJECTS_DIR, projectDir, `${sessionId}.jsonl`);
-	const { messages, totalCount } = await streamSessionMessages(filePath, { offset, limit });
+	const { messages, totalCount, activeDurationMinutes } = await getMessagePage(filePath, offset, limit);
 	const meta = getSessionMeta(sessionId);
 	const facets = getSessionFacets(sessionId);
-	const activeDurationMinutes = getActiveDurationFromJsonl(filePath);
 
 	// Extract first prompt from messages when meta is unavailable
 	let firstPrompt = meta?.first_prompt || '';
@@ -62,7 +121,8 @@ export async function loadFullSession(
 	sessionId: string
 ): Promise<{ messages: ConversationMessage[]; totalCount: number }> {
 	const filePath = join(PROJECTS_DIR, projectDir, `${sessionId}.jsonl`);
-	return streamSessionMessages(filePath, { offset: 0, limit: Number.MAX_SAFE_INTEGER });
+	const { messages } = await getSessionTranscript(filePath);
+	return { messages: structuredClone(messages), totalCount: messages.length };
 }
 
 export async function loadSessionMessages(
@@ -72,9 +132,9 @@ export async function loadSessionMessages(
 	limit: number
 ): Promise<{ messages: ConversationMessage[]; totalCount: number }> {
 	const filePath = join(PROJECTS_DIR, projectDir, `${sessionId}.jsonl`);
-	const result = await streamSessionMessages(filePath, { offset, limit });
-	await renderMessagesMarkdown(result.messages);
-	return result;
+	const { messages, totalCount } = await getMessagePage(filePath, offset, limit);
+	await renderMessagesMarkdown(messages);
+	return { messages, totalCount };
 }
 
 export async function renderMessagesMarkdown(messages: ConversationMessage[]): Promise<void> {
