@@ -2,6 +2,7 @@
 	import { tick } from 'svelte';
 	import UserMessage from './UserMessage.svelte';
 	import AssistantMessage from './AssistantMessage.svelte';
+	import ConversationSearch from './ConversationSearch.svelte';
 	import { hasNonToolContent } from '$utils/message-filter.js';
 	import type { ConversationMessage } from '$lib/server/types.js';
 
@@ -9,13 +10,30 @@
 		messages,
 		totalCount,
 		onLoadMore,
-		hideTools = $bindable(false)
+		hideTools = $bindable(false),
+		searchUrl
 	}: {
 		messages: ConversationMessage[];
 		totalCount: number;
 		onLoadMore?: (limit?: number) => Promise<void>;
 		hideTools?: boolean;
+		/** Endpoint for in-conversation search (`?q=`); omit to hide the search box. */
+		searchUrl?: string;
 	} = $props();
+
+	let threadEl: HTMLDivElement | undefined = $state();
+
+	/** Load messages through `index` (plus a little context after it) for search navigation. */
+	async function ensureLoaded(index: number) {
+		if (index < messages.length || !onLoadMore) return;
+		const want = Math.min(index - messages.length + 20, totalCount - messages.length);
+		loading = true;
+		try {
+			await onLoadMore(want);
+		} finally {
+			loading = false;
+		}
+	}
 
 	let loading = $state(false);
 	let expandDiffs = $state(false);
@@ -80,9 +98,21 @@
 
 <svelte:window bind:scrollY bind:innerHeight onresize={measure} onscroll={measure} />
 
-<div class="space-y-6">
-	<!-- View toggles -->
-	<div class="flex items-center justify-end gap-2">
+<div class="space-y-6" bind:this={threadEl}>
+	<!-- Toolbar: search + view toggles. Sticks below the page header while scrolling. -->
+	<div
+		class="sticky top-14 z-[5] -mx-6 px-6 py-2 flex items-center gap-2 bg-bg/80 backdrop-blur-md"
+	>
+		{#if searchUrl}
+			<ConversationSearch
+				{searchUrl}
+				root={threadEl}
+				loadedCount={messages.length}
+				renderKey={visibleMessages}
+				{ensureLoaded}
+			/>
+		{/if}
+		<div class="flex-1"></div>
 		<button
 			onclick={() => (hideTools = !hideTools)}
 			class="flex items-center gap-2 px-3 py-1.5 text-xs font-mono rounded-lg border transition-colors cursor-pointer {hideTools
@@ -112,7 +142,7 @@
 	</div>
 
 	{#each visibleMessages as msg (msg.id)}
-		<div class="py-2">
+		<div class="py-2" data-msg-id={msg.id}>
 			{#if msg.role === 'user'}
 				<UserMessage content={msg.content} timestamp={msg.timestamp} />
 			{:else if msg.role === 'assistant'}

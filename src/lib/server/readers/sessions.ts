@@ -4,6 +4,7 @@ import { readSessionTranscript, type SessionTranscript } from '../parsers/jsonl.
 import { getSessionMeta } from './session-meta.js';
 import { getSessionFacets } from './session-facets.js';
 import { createRecentFileCache } from '../file-cache.js';
+import { searchConversation, type ConversationSearchResult } from '../conversation-search.js';
 import { renderMarkdown } from '../markdown.js';
 import type { ConversationMessage, SessionMeta, SessionFacets, TextBlock } from '../types.js';
 
@@ -87,6 +88,17 @@ export async function loadFullSession(
 	const filePath = join(PROJECTS_DIR, projectDir, `${sessionId}.jsonl`);
 	const { messages } = await getSessionTranscript(filePath);
 	return { messages: structuredClone(messages), totalCount: messages.length };
+}
+
+/** Find the messages of a session that contain `query` (searches the whole transcript). */
+export async function searchSession(
+	projectDir: string,
+	sessionId: string,
+	query: string
+): Promise<ConversationSearchResult> {
+	const filePath = join(PROJECTS_DIR, projectDir, `${sessionId}.jsonl`);
+	const { messages } = await getSessionTranscript(filePath);
+	return searchConversation(messages, query);
 }
 
 export async function loadSessionMessages(
