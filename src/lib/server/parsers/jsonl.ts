@@ -22,6 +22,11 @@ interface RawJsonlLine {
 	[key: string]: unknown;
 }
 
+function toBlocks(content: string | ContentBlock[]): ContentBlock[] {
+	if (Array.isArray(content)) return content;
+	return content.trim() ? [{ type: 'text', text: content }] : [];
+}
+
 /** Compute active duration from timestamps: sum gaps ≤ 5 min, return minutes */
 export function computeActiveDuration(timestamps: number[]): number {
 	const MAX_GAP_MS = 5 * 60 * 1000;
@@ -45,7 +50,7 @@ export interface SessionTranscript {
 /**
  * Stream a JSONL session file once and return all deduplicated conversation
  * messages plus the session's active duration.
- * Assistant chunks with the same message.id are deduplicated — only the last one is kept.
+ * Assistant lines sharing a message.id (one per content block) are merged into one message.
  */
 export async function readSessionTranscript(filePath: string): Promise<SessionTranscript> {
 	// Claude Code archives old session transcripts: only a sessions-index.json
@@ -101,7 +106,13 @@ export async function readSessionTranscript(filePath: string): Promise<SessionTr
 				}
 			};
 
-			if (!messagesById.has(msgId)) {
+			// Claude Code writes one line per content block of a reply (e.g. thinking,
+			// then text, then tool_use), all sharing message.id. Merge them in order —
+			// keeping only the last line dropped the reply's text and thinking.
+			const existing = messagesById.get(msgId);
+			if (existing) {
+				msg.content = [...toBlocks(existing.content), ...toBlocks(msg.content)];
+			} else {
 				orderedIds.push(msgId);
 			}
 			messagesById.set(msgId, msg);
