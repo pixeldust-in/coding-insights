@@ -15,3 +15,7 @@ export const SETTINGS_LOCAL_PATH = join(CLAUDE_DIR, 'settings.local.json');
 export const PLUGINS_PATH = join(CLAUDE_DIR, 'plugins', 'installed_plugins.json');
 export const CLAUDE_MD_PATH = join(CLAUDE_DIR, 'CLAUDE.md');
 export const AGENTS_DIR = join(CLAUDE_DIR, 'agents');
+
+// App-owned cache (derived data only, safe to delete). Kept outside ~/.claude,
+// which the app treats as read-only.
+export const CACHE_DIR = join(homedir(), '.cache', 'coding-insights');

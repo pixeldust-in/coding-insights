@@ -328,7 +328,7 @@ function extractLanguagesFromPatch(input: string): string[] {
 /**
  * Full scan to get accurate message count and token totals.
  */
-export async function fullScanCodexSession(filePath: string): Promise<{
+export interface CodexSessionScan {
 	messageCount: number;
 	totalInputTokens: number;
 	totalOutputTokens: number;
@@ -337,7 +337,9 @@ export async function fullScanCodexSession(filePath: string): Promise<{
 	languages: Record<string, number>;
 	hourOfDay: number | null;
 	durationMinutes: number;
-}> {
+}
+
+export async function fullScanCodexSession(filePath: string): Promise<CodexSessionScan> {
 	const rl = createInterface({
 		input: createReadStream(filePath, { encoding: 'utf-8' }),
 		crlfDelay: Infinity

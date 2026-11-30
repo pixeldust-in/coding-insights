@@ -3,6 +3,7 @@ import { join } from 'path';
 import { PROJECTS_DIR } from '../config.js';
 import { decodeDirName, shortName } from '../parsers/path-codec.js';
 import { readAllSessionMeta } from './session-meta.js';
+import { cleanPromptPreview, extractSessionName, getTranscriptSummary } from '../transcript-index.js';
 import type { Project, SessionsIndex, SessionListItem, SessionMeta } from '../types.js';
 
 export function listProjects(): Project[] {
@@ -80,21 +81,22 @@ export function getProjectDisplayName(dirName: string): string {
 	return shortName(decodeDirName(dirName));
 }
 
-export function listAllSessions(): SessionListItem[] {
+export async function listAllSessions(): Promise<SessionListItem[]> {
 	const projects = listProjects();
-	const all: SessionListItem[] = [];
-	for (const p of projects) {
-		const sessions = listProjectSessions(p.dirName);
-		const name = getProjectDisplayName(p.dirName);
-		for (const s of sessions) {
-			all.push({ ...s, projectName: name, projectDir: p.dirName });
-		}
-	}
+	// Projects are listed in parallel; transcript scans share a global concurrency limit.
+	const perProject = await Promise.all(
+		projects.map(async (p) => {
+			const sessions = await listProjectSessions(p.dirName);
+			const name = getProjectDisplayName(p.dirName);
+			return sessions.map((s) => ({ ...s, projectName: name, projectDir: p.dirName }));
+		})
+	);
+	const all = perProject.flat();
 	all.sort((a, b) => (b.modified > a.modified ? 1 : -1));
 	return all;
 }
 
-export function listProjectSessions(dirName: string): SessionListItem[] {
+export async function listProjectSessions(dirName: string): Promise<SessionListItem[]> {
 	const projectDir = join(PROJECTS_DIR, dirName);
 	const indexPath = join(projectDir, 'sessions-index.json');
 	const metaMap = readAllSessionMeta();
@@ -104,10 +106,14 @@ export function listProjectSessions(dirName: string): SessionListItem[] {
 	if (existsSync(indexPath)) {
 		try {
 			const index: SessionsIndex = JSON.parse(readFileSync(indexPath, 'utf-8'));
-			for (const e of index.entries) {
+			const parsedAll = await Promise.all(
+				index.entries.map((e) => {
+					const jsonlPath = join(projectDir, `${e.sessionId}.jsonl`);
+					return existsSync(jsonlPath) ? parseJsonlInfo(jsonlPath) : Promise.resolve(undefined);
+				})
+			);
+			index.entries.forEach((e, i) => {
 				const meta = metaMap.get(e.sessionId);
-				const jsonlPath = join(projectDir, `${e.sessionId}.jsonl`);
-				const parsed = existsSync(jsonlPath) ? parseJsonlInfo(jsonlPath) : undefined;
 				sessions.set(e.sessionId, mergeSessionData(e.sessionId, {
 					firstPrompt: e.firstPrompt,
 					summary: e.summary,
@@ -115,8 +121,8 @@ export function listProjectSessions(dirName: string): SessionListItem[] {
 					created: e.created,
 					modified: e.modified,
 					gitBranch: e.gitBranch
-				}, meta, parsed));
-			}
+				}, meta, parsedAll[i]));
+			});
 		} catch {
 			// ignore malformed index; JSONL scan below still runs
 		}
@@ -131,10 +137,13 @@ export function listProjectSessions(dirName: string): SessionListItem[] {
 		jsonlFiles = [];
 	}
 
-	for (const file of jsonlFiles) {
-		const sessionId = file.replace(/\.jsonl$/, '');
-		if (sessions.has(sessionId)) continue;
+	const pending = jsonlFiles
+		.map((file) => ({ file, sessionId: file.replace(/\.jsonl$/, '') }))
+		.filter(({ sessionId }) => !sessions.has(sessionId));
 
+	const parsedFiles = await Promise.all(pending.map(({ file }) => parseJsonlInfo(join(projectDir, file))));
+
+	pending.forEach(({ file, sessionId }, i) => {
 		const meta = metaMap.get(sessionId);
 		const filePath = join(projectDir, file);
 
@@ -148,7 +157,7 @@ export function listProjectSessions(dirName: string): SessionListItem[] {
 			// skip
 		}
 
-		const parsed = parseJsonlInfo(filePath);
+		const parsed = parsedFiles[i];
 		const firstPrompt = meta?.first_prompt ?? parsed.firstPrompt;
 		const userCount = meta?.user_message_count ?? parsed.userCount;
 		const assistantCount = meta?.assistant_message_count ?? parsed.assistantCount;
@@ -161,7 +170,7 @@ export function listProjectSessions(dirName: string): SessionListItem[] {
 			modified,
 			gitBranch: ''
 		}, meta, parsed));
-	}
+	});
 
 	return [...sessions.values()].sort((a, b) => (b.modified > a.modified ? 1 : -1));
 }
@@ -176,31 +185,6 @@ interface ParsedJsonlInfo {
 	durationMinutes: number;
 }
 
-/** Extract a user-assigned session name from the "named this session" reminder text */
-function extractSessionName(text: string | undefined): string {
-	const m = text?.match(/named this session "([^"]+)"/);
-	return m ? m[1].trim() : '';
-}
-
-/**
- * Turn raw user-message text into a clean prompt preview.
- * Surfaces slash-command arguments, and drops system reminders / meta wrappers
- * that would otherwise show up as noisy `<system-reminder>…` / `<command-message>…` rows.
- */
-function cleanPromptPreview(text: string | undefined): string {
-	const t = (text ?? '').trim();
-	if (!t) return '';
-	if (t.startsWith('<command-message>') || t.startsWith('<command-name>')) {
-		const args = t.match(/<command-args>([\s\S]*?)<\/command-args>/);
-		if (args && args[1].trim()) return args[1].trim();
-		const name = t.match(/<command-name>([\s\S]*?)<\/command-name>/);
-		if (name && name[1].trim()) return name[1].trim();
-		return '';
-	}
-	if (t.startsWith('<system-reminder') || t.startsWith('<local-command')) return '';
-	return t;
-}
-
 const EMPTY_JSONL_INFO: ParsedJsonlInfo = {
 	firstPrompt: '',
 	sessionName: '',
@@ -211,133 +195,21 @@ const EMPTY_JSONL_INFO: ParsedJsonlInfo = {
 	durationMinutes: 0
 };
 
-// Full-transcript parsing is expensive (hundreds of MB across all sessions), and
-// listing pages call this for every session on every request. Cache per file,
-// invalidated by mtime+size, so only transcripts that changed get re-parsed.
-const jsonlInfoCache = new Map<string, { mtimeMs: number; size: number; info: ParsedJsonlInfo }>();
-
-function parseJsonlInfo(filePath: string): ParsedJsonlInfo {
-	let mtimeMs: number;
-	let size: number;
+/** Listing fields for one transcript, from the shared (cached) transcript index. */
+async function parseJsonlInfo(filePath: string): Promise<ParsedJsonlInfo> {
 	try {
-		({ mtimeMs, size } = statSync(filePath));
+		const t = await getTranscriptSummary(filePath);
+		return {
+			firstPrompt: t.firstPrompt,
+			sessionName: t.sessionName,
+			userCount: t.userCount,
+			assistantCount: t.assistantMessages,
+			inputTokens: t.inputTokens,
+			outputTokens: t.outputTokens,
+			durationMinutes: t.durationMinutes
+		};
 	} catch {
 		return EMPTY_JSONL_INFO;
-	}
-
-	const cached = jsonlInfoCache.get(filePath);
-	if (cached && cached.mtimeMs === mtimeMs && cached.size === size) return cached.info;
-
-	const info = parseJsonlInfoUncached(filePath);
-	jsonlInfoCache.set(filePath, { mtimeMs, size, info });
-	return info;
-}
-
-function parseJsonlInfoUncached(filePath: string): ParsedJsonlInfo {
-	try {
-		const content = readFileSync(filePath, 'utf-8');
-		let firstPrompt = '';
-		let sessionName = '';
-		let userCount = 0;
-		let assistantCount = 0;
-		let inputTokens = 0;
-		let outputTokens = 0;
-		const timestamps: number[] = [];
-
-		for (const line of content.split('\n')) {
-			if (!line.trim()) continue;
-			try {
-				const obj = JSON.parse(line);
-				const ts = obj.timestamp;
-				if (ts) {
-					const t = new Date(ts).getTime();
-					if (!isNaN(t)) timestamps.push(t);
-				}
-				if (obj.type === 'user') {
-					const msg = obj.message;
-					if (!msg?.content) continue;
-					let text = '';
-					if (typeof msg.content === 'string') {
-						text = msg.content;
-					} else if (Array.isArray(msg.content)) {
-						text = msg.content
-							.filter((b: { type: string }) => b.type === 'text')
-							.map((b: { text: string }) => b.text)
-							.join(' ');
-					}
-					text = text.trim();
-					if (!text) continue;
-
-					// Capture the user-assigned session name (lives in an isMeta reminder)
-					if (!sessionName) sessionName = extractSessionName(text);
-
-					// Skip command/system messages when counting + previewing
-					if (
-						!text.startsWith('<command-name>') &&
-						!text.startsWith('<local-command')
-					) {
-						userCount++;
-						if (!firstPrompt) {
-							firstPrompt = cleanPromptPreview(text).slice(0, 200);
-						}
-					}
-				} else if (obj.type === 'assistant') {
-					assistantCount++;
-					const usage = obj.message?.usage;
-					if (usage) {
-						inputTokens += (usage.input_tokens ?? 0)
-							+ (usage.cache_read_input_tokens ?? 0)
-							+ (usage.cache_creation_input_tokens ?? 0);
-						outputTokens += usage.output_tokens ?? 0;
-					}
-				}
-			} catch {
-				// skip malformed lines
-			}
-		}
-
-		const durationMinutes = computeActiveDuration(timestamps);
-
-		return { firstPrompt, sessionName, userCount, assistantCount, inputTokens, outputTokens, durationMinutes };
-	} catch {
-		return EMPTY_JSONL_INFO;
-	}
-}
-
-/** Compute active duration from timestamps: sum gaps ≤ 5 min, return minutes */
-export function computeActiveDuration(timestamps: number[]): number {
-	const MAX_GAP_MS = 5 * 60 * 1000;
-	let totalMs = 0;
-	for (let i = 1; i < timestamps.length; i++) {
-		const gap = timestamps[i] - timestamps[i - 1];
-		if (gap <= MAX_GAP_MS) {
-			totalMs += gap;
-		}
-	}
-	return totalMs / 60000;
-}
-
-/** Read a JSONL file and compute active duration (minutes) from its timestamps */
-export function getActiveDurationFromJsonl(filePath: string): number {
-	try {
-		const content = readFileSync(filePath, 'utf-8');
-		const timestamps: number[] = [];
-		for (const line of content.split('\n')) {
-			if (!line.trim()) continue;
-			try {
-				const obj = JSON.parse(line);
-				const ts = obj.timestamp;
-				if (ts) {
-					const t = new Date(ts).getTime();
-					if (!isNaN(t)) timestamps.push(t);
-				}
-			} catch {
-				// skip malformed lines
-			}
-		}
-		return computeActiveDuration(timestamps);
-	} catch {
-		return 0;
 	}
 }
 

@@ -1,19 +1,11 @@
-import { listAllCodexSessions, findSessionFile } from './sessions.js';
-import { fullScanCodexSession } from '../parsers/codex-jsonl.js';
+import { listAllCodexSessions, getCodexSessionScan } from './sessions.js';
 import { shortName } from '../../parsers/path-codec.js';
 import type { CodexDashboardStats } from '../types.js';
 import type { DailyProjectActivity, DailyProjectTokens, ProjectTokenUsage } from '../../types.js';
 
-let cachedStats: CodexDashboardStats | null = null;
-let cacheTime = 0;
-const CACHE_TTL = 60_000; // 60 seconds
-
 export async function computeCodexStats(): Promise<CodexDashboardStats> {
-	const now = Date.now();
-	if (cachedStats && now - cacheTime < CACHE_TTL) {
-		return cachedStats;
-	}
-
+	// Per-rollout scans are cached by mtime+size (see sessions.ts), so this only
+	// re-reads rollouts that changed; aggregation itself is cheap.
 	const sessions = await listAllCodexSessions();
 
 	let totalMessages = 0;
@@ -31,11 +23,14 @@ export async function computeCodexStats(): Promise<CodexDashboardStats> {
 	const projectTokenMap = new Map<string, { input: number; output: number }>(); // project -> tokens
 	const projectTotalMessages = new Map<string, number>(); // project -> total messages
 
-	for (const session of sessions) {
-		const filePath = findSessionFile(session.sessionId);
-		if (!filePath) continue;
+	const scans = await Promise.all(
+		sessions.map((s) => getCodexSessionScan(s.filePath).catch(() => null))
+	);
 
-		const scan = await fullScanCodexSession(filePath);
+	for (let i = 0; i < sessions.length; i++) {
+		const session = sessions[i];
+		const scan = scans[i];
+		if (!scan) continue;
 		totalMessages += scan.messageCount;
 		totalTokens += scan.totalInputTokens + scan.totalOutputTokens;
 
@@ -185,7 +180,5 @@ export async function computeCodexStats(): Promise<CodexDashboardStats> {
 		projectTokenUsage
 	};
 
-	cachedStats = stats;
-	cacheTime = now;
 	return stats;
 }

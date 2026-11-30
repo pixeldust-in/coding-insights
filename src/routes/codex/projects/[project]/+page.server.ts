@@ -1,6 +1,5 @@
 import type { PageServerLoad } from './$types';
-import { listAllCodexSessions, findSessionFile } from '$lib/server/codex/readers/sessions.js';
-import { fullScanCodexSession } from '$lib/server/codex/parsers/codex-jsonl.js';
+import { listAllCodexSessions, getCodexSessionScan } from '$lib/server/codex/readers/sessions.js';
 import { shortName } from '$lib/server/parsers/path-codec.js';
 
 export const load: PageServerLoad = async ({ params }) => {
@@ -15,12 +14,9 @@ export const load: PageServerLoad = async ({ params }) => {
 	let totalToolCalls = 0;
 	let totalDurationMinutes = 0;
 
-	const scanPromises = sessions.map(async (s) => {
-		const filePath = findSessionFile(s.sessionId);
-		if (!filePath) return null;
-		return fullScanCodexSession(filePath);
-	});
-	const scans = await Promise.all(scanPromises);
+	const scans = await Promise.all(
+		sessions.map((s) => getCodexSessionScan(s.filePath).catch(() => null))
+	);
 
 	for (let i = 0; i < sessions.length; i++) {
 		const scan = scans[i];

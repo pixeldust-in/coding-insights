@@ -7,7 +7,7 @@ export const load: PageServerLoad = async () => {
 
 	// Map sessionId → user-assigned session name so each prompt can show its session
 	const nameById = new Map<string, string>();
-	for (const s of listAllSessions()) {
+	for (const s of await listAllSessions()) {
 		if (s.sessionName) nameById.set(s.sessionId, s.sessionName);
 	}
 
