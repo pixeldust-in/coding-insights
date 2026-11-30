@@ -1,14 +1,54 @@
 import { readdirSync, statSync, existsSync } from 'fs';
 import { join } from 'path';
 import { CODEX_SESSIONS_DIR } from '../config.js';
-import { streamCodexSessionMessages, scanCodexSessionMeta } from '../parsers/codex-jsonl.js';
+import {
+	streamCodexSessionMessages,
+	scanCodexSessionMeta,
+	fullScanCodexSession,
+	type CodexSessionScan
+} from '../parsers/codex-jsonl.js';
 import type { CodexSessionListItem } from '../types.js';
 import type { ConversationMessage } from '../../types.js';
 import { renderMessagesMarkdown } from '../../readers/sessions.js';
+import { createPersistentFileCache, createRecentFileCache } from '../../file-cache.js';
 
-let cachedSessions: CodexSessionListItem[] | null = null;
-let cacheTime = 0;
-const CACHE_TTL = 30_000; // 30 seconds
+// Codex rollouts are large (GBs in total, single files of 300MB+). Per-file
+// results are cached by path+mtime+size and persisted, so only rollouts that
+// changed since the last run are re-read. Bump a version when its scanner changes.
+const metaCache = createPersistentFileCache<CodexSessionListItem | null>({
+	name: 'codex-session-meta',
+	version: 1,
+	scan: scanCodexSessionMeta
+});
+const scanCache = createPersistentFileCache<CodexSessionScan>({
+	name: 'codex-session-scan',
+	version: 1,
+	scan: fullScanCodexSession
+});
+
+/** Full-scan totals (messages, tokens, tool calls, duration) for one rollout, cached. */
+export function getCodexSessionScan(filePath: string): Promise<CodexSessionScan> {
+	return scanCache.get(filePath);
+}
+
+// Recently opened conversations, fully parsed, so paging reuses one parse.
+const conversationCache = createRecentFileCache<ConversationMessage[]>({
+	max: 4,
+	load: async (filePath) =>
+		(await streamCodexSessionMessages(filePath, { offset: 0, limit: Number.MAX_SAFE_INTEGER })).messages
+});
+
+/** A page of a conversation, deep-copied so markdown rendering never mutates the cache. */
+async function loadMessagePage(
+	filePath: string,
+	offset: number,
+	limit: number
+): Promise<{ messages: ConversationMessage[]; totalCount: number }> {
+	const all = await conversationCache.get(filePath);
+	const messages = structuredClone(all.slice(offset, offset + limit));
+	await renderMessagesMarkdown(messages);
+	return { messages, totalCount: all.length };
+}
 
 export function findAllSessionFiles(): string[] {
 	const files: string[] = [];
@@ -45,24 +85,12 @@ export function findAllSessionFiles(): string[] {
 }
 
 export async function listAllCodexSessions(): Promise<CodexSessionListItem[]> {
-	const now = Date.now();
-	if (cachedSessions && now - cacheTime < CACHE_TTL) {
-		return cachedSessions;
-	}
-
 	const files = findAllSessionFiles();
-	const sessions: CodexSessionListItem[] = [];
-
-	for (const filePath of files) {
-		const meta = await scanCodexSessionMeta(filePath);
-		if (meta) sessions.push(meta);
-	}
+	const metas = await Promise.all(files.map((f) => metaCache.get(f).catch(() => null)));
+	const sessions = metas.filter((m): m is CodexSessionListItem => m !== null);
 
 	// Sort by timestamp descending
 	sessions.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
-
-	cachedSessions = sessions;
-	cacheTime = now;
 	return sessions;
 }
 
@@ -78,9 +106,7 @@ export async function loadCodexSession(
 ): Promise<{ messages: ConversationMessage[]; totalCount: number } | null> {
 	const filePath = findSessionFile(sessionId);
 	if (!filePath) return null;
-	const result = await streamCodexSessionMessages(filePath, { offset, limit });
-	await renderMessagesMarkdown(result.messages);
-	return result;
+	return loadMessagePage(filePath, offset, limit);
 }
 
 export async function loadCodexSessionMessages(
@@ -90,7 +116,5 @@ export async function loadCodexSessionMessages(
 ): Promise<{ messages: ConversationMessage[]; totalCount: number }> {
 	const filePath = findSessionFile(sessionId);
 	if (!filePath) return { messages: [], totalCount: 0 };
-	const result = await streamCodexSessionMessages(filePath, { offset, limit });
-	await renderMessagesMarkdown(result.messages);
-	return result;
+	return loadMessagePage(filePath, offset, limit);
 }

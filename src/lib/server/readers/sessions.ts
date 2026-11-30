@@ -1,9 +1,9 @@
-import { statSync } from 'fs';
 import { join } from 'path';
 import { PROJECTS_DIR } from '../config.js';
 import { readSessionTranscript, type SessionTranscript } from '../parsers/jsonl.js';
 import { getSessionMeta } from './session-meta.js';
 import { getSessionFacets } from './session-facets.js';
+import { createRecentFileCache } from '../file-cache.js';
 import { renderMarkdown } from '../markdown.js';
 import type { ConversationMessage, SessionMeta, SessionFacets, TextBlock } from '../types.js';
 
@@ -20,46 +20,10 @@ export interface SessionDetail {
 
 // Parsed transcripts of recently opened sessions. Opening a conversation and
 // paging through it ("load more") reuse one parse instead of re-streaming the
-// whole file (some are 100MB+) on every request. Invalidated by mtime+size;
-// kept small since a single large transcript can hold a lot of message data.
-const MAX_CACHED_TRANSCRIPTS = 4;
-const transcriptCache = new Map<string, { mtimeMs: number; size: number; data: SessionTranscript }>();
-const transcriptInFlight = new Map<string, Promise<SessionTranscript>>();
-
-async function getSessionTranscript(filePath: string): Promise<SessionTranscript> {
-	let mtimeMs: number;
-	let size: number;
-	try {
-		({ mtimeMs, size } = statSync(filePath));
-	} catch {
-		return readSessionTranscript(filePath); // missing file → empty transcript
-	}
-
-	const cached = transcriptCache.get(filePath);
-	if (cached && cached.mtimeMs === mtimeMs && cached.size === size) {
-		// Refresh LRU position.
-		transcriptCache.delete(filePath);
-		transcriptCache.set(filePath, cached);
-		return cached.data;
-	}
-
-	const key = `${filePath}:${mtimeMs}:${size}`;
-	const pending = transcriptInFlight.get(key);
-	if (pending) return pending;
-
-	const promise = readSessionTranscript(filePath)
-		.then((data) => {
-			transcriptCache.delete(filePath);
-			transcriptCache.set(filePath, { mtimeMs, size, data });
-			while (transcriptCache.size > MAX_CACHED_TRANSCRIPTS) {
-				transcriptCache.delete(transcriptCache.keys().next().value!);
-			}
-			return data;
-		})
-		.finally(() => transcriptInFlight.delete(key));
-	transcriptInFlight.set(key, promise);
-	return promise;
-}
+// whole file (some are 100MB+) on every request. Kept small since a single
+// large transcript can hold a lot of message data.
+const transcriptCache = createRecentFileCache<SessionTranscript>({ max: 4, load: readSessionTranscript });
+const getSessionTranscript = (filePath: string) => transcriptCache.get(filePath);
 
 /**
  * A page of messages, deep-copied so markdown rendering (which mutates messages)

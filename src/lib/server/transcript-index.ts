@@ -1,8 +1,6 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'fs';
 import { readFile } from 'fs/promises';
-import { join } from 'path';
-import { CACHE_DIR } from './config.js';
 import { computeActiveDuration } from './parsers/jsonl.js';
+import { createPersistentFileCache, yieldToEventLoop } from './file-cache.js';
 
 /**
  * One pass over a session transcript, producing everything the dashboard
@@ -57,96 +55,21 @@ interface RawLine {
 	};
 }
 
-// Bump whenever TranscriptSummary or the scan logic changes, to invalidate disk caches.
-const CACHE_VERSION = 1;
-const CACHE_FILE = join(CACHE_DIR, `claude-transcripts-v${CACHE_VERSION}.json`);
-const MAX_CONCURRENT_SCANS = 8;
 const YIELD_EVERY_LINES = 2000;
 
-interface CacheEntry {
-	mtimeMs: number;
-	size: number;
-	summary: TranscriptSummary;
-}
-
-let cache: Map<string, CacheEntry> | null = null;
-const inFlight = new Map<string, Promise<TranscriptSummary>>();
-
-function loadDiskCache(): Map<string, CacheEntry> {
-	if (cache) return cache;
-	cache = new Map();
-	try {
-		if (existsSync(CACHE_FILE)) {
-			const raw = JSON.parse(readFileSync(CACHE_FILE, 'utf-8')) as Record<string, CacheEntry>;
-			for (const [path, entry] of Object.entries(raw)) cache.set(path, entry);
-		}
-	} catch {
-		// Corrupt or unreadable cache — start fresh, it will be rewritten.
-	}
-	return cache;
-}
-
-let saveTimer: ReturnType<typeof setTimeout> | null = null;
-
-function scheduleSave(): void {
-	if (saveTimer) return;
-	saveTimer = setTimeout(() => {
-		saveTimer = null;
-		try {
-			if (!cache) return;
-			// Drop entries for transcripts that no longer exist.
-			for (const path of cache.keys()) if (!existsSync(path)) cache.delete(path);
-			mkdirSync(CACHE_DIR, { recursive: true });
-			const tmp = `${CACHE_FILE}.${process.pid}.tmp`;
-			writeFileSync(tmp, JSON.stringify(Object.fromEntries(cache)));
-			renameSync(tmp, CACHE_FILE);
-		} catch {
-			// Persisting is best-effort; the in-memory cache still works.
-		}
-	}, 1000);
-	saveTimer.unref?.();
-}
-
-// Global limit on concurrent transcript scans, shared by every caller.
-let activeScans = 0;
-const waiters: (() => void)[] = [];
-
-async function withScanSlot<T>(fn: () => Promise<T>): Promise<T> {
-	if (activeScans >= MAX_CONCURRENT_SCANS) {
-		await new Promise<void>((resolve) => waiters.push(resolve));
-	}
-	activeScans++;
-	try {
-		return await fn();
-	} finally {
-		activeScans--;
-		waiters.shift()?.();
-	}
-}
+// Bump version whenever TranscriptSummary or the scan logic changes.
+const summaryCache = createPersistentFileCache<TranscriptSummary>({
+	name: 'claude-transcripts',
+	version: 1,
+	scan: scanTranscript
+});
 
 /**
  * Summary for one transcript, from cache when its mtime+size are unchanged.
  * Throws when the file cannot be read.
  */
-export async function getTranscriptSummary(filePath: string): Promise<TranscriptSummary> {
-	const { mtimeMs, size } = statSync(filePath);
-	const entries = loadDiskCache();
-	const cached = entries.get(filePath);
-	if (cached && cached.mtimeMs === mtimeMs && cached.size === size) return cached.summary;
-
-	const key = `${filePath}:${mtimeMs}:${size}`;
-	const pending = inFlight.get(key);
-	if (pending) return pending;
-
-	const promise = withScanSlot(() => scanTranscript(filePath))
-		.then((summary) => {
-			entries.set(filePath, { mtimeMs, size, summary });
-			scheduleSave();
-			return summary;
-		})
-		.finally(() => inFlight.delete(key));
-	inFlight.set(key, promise);
-	return promise;
+export function getTranscriptSummary(filePath: string): Promise<TranscriptSummary> {
+	return summaryCache.get(filePath);
 }
 
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'Update']);
@@ -240,7 +163,7 @@ async function scanTranscript(filePath: string): Promise<TranscriptSummary> {
 	let lineNo = 0;
 
 	for (const line of content.split('\n')) {
-		if (++lineNo % YIELD_EVERY_LINES === 0) await new Promise((r) => setImmediate(r));
+		if (++lineNo % YIELD_EVERY_LINES === 0) await yieldToEventLoop();
 		if (!line.trim()) continue;
 
 		let parsed: RawLine;
